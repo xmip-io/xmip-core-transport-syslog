@@ -2,12 +2,12 @@
 //! declaration names (`crate::declaration`; ADR-0064, amendments 2026-09-26
 //! and 2026-11-26).
 
-use transport::Configured;
 use transport::error::{Result, protocol_error};
+use transport::{Carrier, Configured};
 use xcore::settings::{Read, Settings};
 
+use crate::SyslogTransport;
 use crate::declaration::{self, FACILITY, SEVERITY};
-use crate::{Carrier, SyslogTransport};
 
 impl Configured for SyslogTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
@@ -66,6 +66,7 @@ impl Configured for SyslogTransport {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use transport::Transport;
     use xcore::settings::{Applies, Given};
 
     #[test]
@@ -87,6 +88,18 @@ mod tests {
         assert_eq!(built.timeout, Some(Duration::from_secs(2)));
         let received = SyslogTransport::open("0.0.0.0:514", Applies::Receive, &[]).expect("r");
         assert_eq!(received.carrier, Carrier::Udp);
+        assert_eq!(
+            received.listens_over(),
+            Carrier::Udp,
+            "a Receive Location over UDP"
+        );
+        let received =
+            SyslogTransport::open("0.0.0.0:514", Applies::Receive, &given[..1]).expect("r");
+        assert_eq!(
+            received.listens_over(),
+            Carrier::Tcp,
+            "and over TCP where it says"
+        );
         let Err(refused) = SyslogTransport::open("0.0.0.0:514", Applies::Send, &[]) else {
             panic!("a Send Location names its host");
         };

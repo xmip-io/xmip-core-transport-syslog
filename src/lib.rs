@@ -60,8 +60,9 @@ use transport::listening::{Accepting, Listening};
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
 use transport::{
-    Acknowledgement, ArrivalIdentity, Arrived, Configured, Directions, Pool, Pooled, Taken,
-    Transport, deadline::Within, kept::Kept, pool::alive, sender::Sender, serving::Serving, socket,
+    Acknowledgement, ArrivalIdentity, Arrived, Carrier, Configured, Directions, Pool, Pooled,
+    Taken, Transport, deadline::Within, kept::Kept, pool::alive, sender::Sender, serving::Serving,
+    socket,
 };
 
 /// Why a syslog message cannot be acknowledged after the receive cycle.
@@ -72,14 +73,6 @@ pub const AT_MOST_ONCE: &str = "syslog answers no message: a datagram has nobody
 /// The largest datagram a syslog receiver must take, RFC 5426.
 #[cfg(feature = "default")]
 pub const MAX_DATAGRAM: usize = 65_535;
-
-/// UDP datagrams, or TCP with octet counting.
-#[cfg(feature = "default")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Carrier {
-    Udp,
-    Tcp,
-}
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -239,6 +232,12 @@ impl Transport for SyslogTransport {
 
     fn waiting(&self) -> transport::Waiting {
         transport::Waiting::Waits("the socket, or the listener and kept connections, wait")
+    }
+
+    /// The carrier its settings chose, UDP unless they say `tcp`: a Receive
+    /// Location binds that one alone ([`Configured::listening`]).
+    fn listens_over(&self) -> Carrier {
+        self.carrier
     }
 
     /// One datagram, or one TCP message from whichever sender sends first —
