@@ -3,7 +3,7 @@ name = "xmip-core-transport-syslog"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-syslog"
+repository = "https://github.com/xmip-io/xmip-core-transport-syslog"
 description = "Syslog transport: one RFC 5424 message is one Stream, the header in the origin; UDP datagrams or TCP with octet counting. A xmip-core-transport technology."
 publish.workspace = true
 
