@@ -10,7 +10,7 @@
 //! at-most-once ([`crate::AT_MOST_ONCE`]). Until 2026-10-21 a receive read
 //! one connection until its sender closed, and every send opened one.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
 
 use net::ceiling;
@@ -59,11 +59,10 @@ impl Connection {
                 .and_then(|c| c.trim().parse().ok())
                 .ok_or_else(|| protocol_error("an octet count that is not a number"))?;
             ceiling::within(count, MAX_BODY, "Xmip reads in one frame")?;
-            let mut raw = vec![0u8; count];
-            self.reader
-                .read_exact(&mut raw)
-                .map_err(|e| classify("reading the message", &e))?;
-            raw
+            // Held as it arrives, never to the count a sender claimed before
+            // it sent a byte of it (the estate code review of 2026-12-06:
+            // `vec![0; count]` let 50 bytes cost 64 MiB a connection).
+            read::exact(&mut self.reader, count, "the message")?
         } else {
             let mut raw = Vec::new();
             read::until(&mut self.reader, b'\n', MAX_BODY, &mut raw)?;

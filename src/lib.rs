@@ -481,6 +481,21 @@ mod tests {
     }
 
     #[test]
+    fn a_count_claimed_and_never_sent_breaks_off_held_only_as_it_arrives() {
+        // Until 2026-12-06 the count was allocated before a byte of it
+        // arrived: these few bytes cost the ceiling a connection.
+        let far_end = node().over(Carrier::Tcp);
+        let (listener, address) = far_end.bind_tcp().expect("binding");
+        let mut stream = TcpStream::connect(&address).expect("connecting");
+        let claimed = format!("{} <34>1 - - - - - - cut", net::MAX_BODY);
+        stream.write_all(claimed.as_bytes()).expect("writing");
+        drop(stream);
+        let mut connection = far_end.accept_one(&listener).expect("accepting");
+        let broken = connection.next_message().expect_err("a frame broken off");
+        assert!(broken.message.contains("reading the message"), "{broken}");
+    }
+
+    #[test]
     fn a_hundred_messages_to_one_collector_open_one_connection_taken_one_a_receive() {
         // Until 2026-10-21 every send over TCP opened a connection of its
         // own, and a receive read one connection until its sender closed:
