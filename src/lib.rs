@@ -196,6 +196,21 @@ impl SyslogTransport {
     }
 }
 
+/// The carrier `address` names by its scheme — TCP under `syslog+tcp://`,
+/// UDP under `syslog://` — and the authority after it; no carrier, and the
+/// address whole, where it names neither. The one reading of a syslog
+/// address: a Receive Location's carrier and every send's target. Until
+/// 2026-12-05 only a send read it, so a Receive Location addressed
+/// `syslog+tcp://` listened over UDP (open problem 296).
+#[cfg(feature = "default")]
+pub(crate) fn addressed(address: &str) -> (Option<Carrier>, &str) {
+    match Target::under(declaration::SCHEMES, address) {
+        Some(named) if named.is(&["syslog+tcp"]) => (Some(Carrier::Tcp), named.authority()),
+        Some(named) => (Some(Carrier::Udp), named.authority()),
+        None => (None, address),
+    }
+}
+
 /// One message, whole; acceptance is at-most-once ([`AT_MOST_ONCE`]).
 #[cfg(feature = "default")]
 pub(crate) fn arrived(peer: SocketAddr, raw: &[u8]) -> Result<Arrived> {
@@ -234,8 +249,9 @@ impl Transport for SyslogTransport {
         transport::Waiting::Waits("the socket, or the listener and kept connections, wait")
     }
 
-    /// The carrier its settings chose, UDP unless they say `tcp`: a Receive
-    /// Location binds that one alone ([`Configured::listening`]).
+    /// The carrier its address's scheme or its `carrier` setting chose, UDP
+    /// where neither says ([`addressed`]): a Receive Location binds that one
+    /// alone ([`Configured::listening`]).
     fn listens_over(&self) -> Carrier {
         self.carrier
     }
@@ -266,14 +282,11 @@ impl Transport for SyslogTransport {
     }
 
     /// To `syslog://host:514`, `syslog+tcp://host:514`, or `host:port` over
-    /// the configured carrier.
+    /// the configured carrier ([`addressed`]).
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
-        let (carrier, address) = match Target::under(Self::SCHEMES, target) {
-            Some(named) if named.is(&["syslog+tcp"]) => (Carrier::Tcp, named.authority()),
-            Some(named) => (Carrier::Udp, named.authority()),
-            None => (self.carrier, target),
-        };
+        let (named, address) = addressed(target);
+        let carrier = named.unwrap_or(self.carrier);
         let message = self.compose(bytes);
         match carrier {
             Carrier::Udp => {

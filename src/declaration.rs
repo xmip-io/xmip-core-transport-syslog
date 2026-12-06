@@ -23,7 +23,9 @@ pub const SETTINGS: &Settings = &Settings {
                 choices: &["udp", "tcp"],
             },
             presence: Presence::Optional,
-            meaning: "UDP datagrams, or TCP with octet counting; UDP when left out.",
+            meaning: "UDP datagrams, or TCP with octet counting; when left out, what the \
+                      address's scheme says, syslog+tcp TCP and syslog UDP, else UDP; a \
+                      setting the scheme disagrees with is refused.",
             applies: Applies::Both,
         },
         Setting {

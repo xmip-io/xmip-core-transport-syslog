@@ -17,16 +17,39 @@ impl Configured for SyslogTransport {
         Some(&mut self.timeout)
     }
 
+    /// The whole address: its scheme says the carrier, a Receive
+    /// Location's as every send's ([`crate::addressed`]).
+    fn own_terms(address: &str) -> &str {
+        address
+    }
+
+    /// The carrier the address's scheme names, else the `carrier` setting,
+    /// else UDP; a setting the scheme disagrees with is refused rather than
+    /// one of the two passed over.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
+        let (named, bind) = crate::addressed(address);
+        let set = settings.optional_text("carrier").map(|carrier| {
+            if carrier == "tcp" {
+                Carrier::Tcp
+            } else {
+                Carrier::Udp
+            }
+        });
+        if let (Some(named), Some(set)) = (named, set)
+            && named != set
+        {
+            return Err(protocol_error(format!(
+                "the address {address} says {named} and the carrier setting {set}: leave \
+                 the setting out or make the two agree"
+            )));
+        }
         // A Receive Location reads no header: it names nothing it sends.
         let mut transport = SyslogTransport::new(
-            address,
+            bind,
             settings.optional_text("hostname").unwrap_or_default(),
             settings.optional_text("app_name").unwrap_or_default(),
-        );
-        if settings.optional_text("carrier") == Some("tcp") {
-            transport = transport.over(Carrier::Tcp);
-        }
+        )
+        .over(named.or(set).unwrap_or(Carrier::Udp));
         // A Send Location's defaults are filled in; a Receive Location's are
         // the constructor's own, since it sends nothing.
         let priority = |name, held: u8| {
@@ -104,5 +127,49 @@ mod tests {
             panic!("a Send Location names its host");
         };
         assert!(refused.message.contains("hostname"), "{}", refused.message);
+    }
+
+    /// Open problem 296, 2026-12-05: a Receive Location addressed
+    /// `syslog+tcp://` with no `carrier` setting bound UDP, and a Send
+    /// Location's target reached its send with the scheme taken off.
+    #[test]
+    fn the_address_says_the_carrier_on_both_sides_and_a_setting_against_it_is_refused() {
+        let given = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let waited = [given("timeout", "2s")];
+        let receive = SyslogTransport::open("syslog+tcp://127.0.0.1:0", Applies::Receive, &waited)
+            .expect("built");
+        assert_eq!(receive.listens_over(), Carrier::Tcp);
+        let bound = receive.listening().expect("bound").expect("an address");
+        let address = format!("syslog+tcp://{bound}");
+        let named = [given("hostname", "edge-01"), given("timeout", "2s")];
+        let send = SyslogTransport::open(&address, Applies::Send, &named).expect("built");
+        let target = SyslogTransport::own_target(&address);
+        send.send(target, b"over tcp").expect("sent over tcp");
+        let arrived = receive.receive().expect("received").remove(0);
+        assert_eq!(arrived.taken().expect("taken").bytes, b"over tcp");
+
+        let udp = SyslogTransport::open("syslog://0.0.0.0:514", Applies::Receive, &[]);
+        assert_eq!(udp.expect("built").listens_over(), Carrier::Udp);
+        for (address, carrier) in [
+            ("syslog://0.0.0.0:514", "tcp"),
+            ("syslog+tcp://0.0.0.0:514", "udp"),
+        ] {
+            let against = [given("carrier", carrier)];
+            let Err(refused) = SyslogTransport::open(address, Applies::Receive, &against) else {
+                panic!("{address} with the carrier setting {carrier}");
+            };
+            assert!(
+                refused.message.contains("carrier setting"),
+                "{}",
+                refused.message
+            );
+        }
+        let agreed = [given("carrier", "tcp")];
+        let built = SyslogTransport::open("syslog+tcp://0.0.0.0:514", Applies::Receive, &agreed);
+        let built = built.expect("agreed");
+        assert_eq!(
+            (built.carrier, built.bind.as_str()),
+            (Carrier::Tcp, "0.0.0.0:514")
+        );
     }
 }
