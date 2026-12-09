@@ -30,6 +30,8 @@ const COUNTED: usize = MAX_BODY.ilog10() as usize + 2;
 pub struct Connection {
     reader: BufReader<Within>,
     peer: SocketAddr,
+    /// A newline-terminated message as it is read, kept between messages.
+    line: Vec<u8>,
 }
 
 impl Connection {
@@ -39,6 +41,7 @@ impl Connection {
         Self {
             reader: BufReader::new(stream),
             peer,
+            line: Vec::new(),
         }
     }
 
@@ -53,7 +56,7 @@ impl Connection {
             Ok([first, ..]) => *first,
             Err(error) => return Err(classify("reading a frame", &error)),
         };
-        let raw = if first.is_ascii_digit() {
+        if first.is_ascii_digit() {
             let mut count = Vec::with_capacity(COUNTED);
             read::until(&mut self.reader, b' ', COUNTED, &mut count)?;
             let count: usize = str::from_utf8(&count)
@@ -64,16 +67,19 @@ impl Connection {
             // Held as it arrives, never to the count a sender claimed before
             // it sent a byte of it (the estate code review of 2026-12-06:
             // `vec![0; count]` let 50 bytes cost 64 MiB a connection).
-            read::exact(&mut self.reader, count, "the message")?
-        } else {
-            let mut raw = Vec::new();
-            read::until(&mut self.reader, b'\n', MAX_BODY, &mut raw)?;
-            while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                raw.pop();
-            }
-            raw
-        };
-        crate::arrived(self.peer, &raw).map(Some)
+            let raw = read::exact(&mut self.reader, count, "the message")?;
+            return crate::arrived(self.peer, &raw).map(Some);
+        }
+        // Kept between messages, and never more than one read's worth once
+        // a long one is gone.
+        self.line.clear();
+        self.line.shrink_to(read::CHUNK);
+        read::until(&mut self.reader, b'\n', MAX_BODY, &mut self.line)?;
+        let mut raw: &[u8] = &self.line;
+        while let [rest @ .., b'\n' | b'\r'] = raw {
+            raw = rest;
+        }
+        crate::arrived(self.peer, raw).map(Some)
     }
 
     /// One turn for a kept listener: the next message, or the sender gone.
