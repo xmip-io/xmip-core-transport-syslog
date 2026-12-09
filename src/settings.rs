@@ -90,18 +90,18 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use transport::Transport;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn syslog_declares_its_settings_and_reads_through_them() {
-        assert_eq!(SyslogTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            ("carrier".to_string(), Given::Text("tcp".to_string())),
-            ("hostname".to_string(), Given::Text("edge-01".to_string())),
+        SyslogTransport::SETTINGS.assert_sound();
+        let written = [
+            given("carrier", "tcp"),
+            given("hostname", "edge-01"),
             ("severity".to_string(), Given::Integer(3)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
-        let built = SyslogTransport::open("0.0.0.0:514", Applies::Send, &given).expect("built");
+        let built = SyslogTransport::open("0.0.0.0:514", Applies::Send, &written).expect("built");
         assert_eq!(built.carrier, Carrier::Tcp);
         assert_eq!(
             (built.hostname.as_str(), built.app_name.as_str()),
@@ -117,7 +117,7 @@ mod tests {
             "a Receive Location over UDP"
         );
         let received =
-            SyslogTransport::open("0.0.0.0:514", Applies::Receive, &given[..1]).expect("r");
+            SyslogTransport::open("0.0.0.0:514", Applies::Receive, &written[..1]).expect("r");
         assert_eq!(
             received.listens_over(),
             Carrier::Tcp,
@@ -134,7 +134,6 @@ mod tests {
     /// Location's target reached its send with the scheme taken off.
     #[test]
     fn the_address_says_the_carrier_on_both_sides_and_a_setting_against_it_is_refused() {
-        let given = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let waited = [given("timeout", "2s")];
         let receive = SyslogTransport::open("syslog+tcp://127.0.0.1:0", Applies::Receive, &waited)
             .expect("built");
