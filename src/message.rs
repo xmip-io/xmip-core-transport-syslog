@@ -82,7 +82,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Header, &[u8])> {
         .position(|b| *b == b'>')
         .filter(|at| (1..=3).contains(at))
         .ok_or_else(|| protocol_error("a PRI that is not one to three digits"))?;
-    let priority: u16 = std::str::from_utf8(&rest[..close])
+    let priority: u8 = std::str::from_utf8(&rest[..close])
         .ok()
         .and_then(|digits| digits.parse().ok())
         .filter(|p| *p <= 191)
@@ -104,12 +104,10 @@ pub fn parse(bytes: &[u8]) -> Result<(Header, &[u8])> {
         Some(_) => return Err(protocol_error("structured data not followed by a space")),
     };
     let text = |index: usize| String::from_utf8_lossy(fields[index]).into_owned();
-    let facility = u8::try_from(priority / 8).unwrap_or(0);
-    let severity = u8::try_from(priority % 8).unwrap_or(0);
     Ok((
         Header {
-            facility,
-            severity,
+            facility: priority / 8,
+            severity: priority % 8,
             timestamp: text(0),
             hostname: text(1),
             app_name: text(2),
@@ -185,7 +183,7 @@ fn timestamp(unix_nanos: i128) -> String {
     let seconds = i64::try_from(unix_nanos.div_euclid(NANOS_A_SECOND)).unwrap_or(0);
     let micros = unix_nanos.rem_euclid(NANOS_A_SECOND) / 1_000;
     let whole = CivilTime::from_unix(seconds).rfc3339();
-    format!("{}.{micros:06}Z", whole.trim_end_matches('Z'))
+    format!("{}.{micros:06}Z", whole.trim_suffix('Z'))
 }
 
 #[cfg(test)]

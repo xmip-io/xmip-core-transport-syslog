@@ -38,6 +38,8 @@ pub mod message;
 mod settings;
 
 #[cfg(feature = "default")]
+use std::fmt;
+#[cfg(feature = "default")]
 use std::io::Write;
 #[cfg(feature = "default")]
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -51,7 +53,7 @@ use declaration::{FACILITY, SEVERITY};
 #[cfg(feature = "default")]
 pub use message::Header;
 #[cfg(feature = "default")]
-use net::Target;
+use net::{Target, ceiling};
 #[cfg(feature = "default")]
 use transport::error::{Result, classify, protocol_error};
 #[cfg(feature = "default")]
@@ -96,6 +98,26 @@ pub struct SyslogTransport {
     connections: Serving<Connection>,
 }
 
+/// Every field but the senders' kept connections, which
+/// `transport::serving::Serving` shows nothing of.
+#[cfg(feature = "default")]
+impl fmt::Debug for SyslogTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyslogTransport")
+            .field("bind", &self.bind)
+            .field("carrier", &self.carrier)
+            .field("hostname", &self.hostname)
+            .field("app_name", &self.app_name)
+            .field("facility", &self.facility)
+            .field("severity", &self.severity)
+            .field("timeout", &self.timeout)
+            .field("sender", &self.sender)
+            .field("collectors", &self.collectors)
+            .field("datagrams", &self.datagrams)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A Send Location's connection to one collector over TCP, kept between
 /// its messages.
 #[cfg(feature = "default")]
@@ -116,12 +138,16 @@ impl SyslogTransport {
     /// Messages sent name `hostname` and `app_name`, under [`FACILITY`] and
     /// [`SEVERITY`].
     #[must_use]
-    pub fn new(bind: impl Into<String>, hostname: &str, app_name: &str) -> Self {
+    pub fn new(
+        bind: impl Into<String>,
+        hostname: impl Into<String>,
+        app_name: impl Into<String>,
+    ) -> Self {
         Self {
             bind: bind.into(),
             carrier: Carrier::Udp,
-            hostname: hostname.to_string(),
-            app_name: app_name.to_string(),
+            hostname: hostname.into(),
+            app_name: app_name.into(),
             facility: FACILITY,
             severity: SEVERITY,
             timeout: None,
@@ -290,9 +316,7 @@ impl Transport for SyslogTransport {
         let message = self.compose(bytes);
         match carrier {
             Carrier::Udp => {
-                if message.len() > MAX_DATAGRAM {
-                    return Err(protocol_error("a message over what a datagram carries"));
-                }
+                ceiling::within(message.len(), MAX_DATAGRAM, "one datagram carries")?;
                 self.sender.send_to(&message, address)
             }
             Carrier::Tcp => {

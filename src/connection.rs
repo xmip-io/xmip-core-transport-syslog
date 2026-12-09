@@ -20,8 +20,13 @@ use transport::deadline::Within;
 use transport::error::{Result, classify, protocol_error};
 use transport::serving::{Open, Turn};
 
+/// The most an octet count and its space take: no count Xmip reads has more
+/// digits than the ceiling itself.
+const COUNTED: usize = MAX_BODY.ilog10() as usize + 2;
+
 /// One TCP sender's messages, octet-counted or newline-terminated, RFC 6587,
 /// each read within its turn.
+#[derive(Debug)]
 pub struct Connection {
     reader: BufReader<Within>,
     peer: SocketAddr,
@@ -49,11 +54,8 @@ impl Connection {
             Err(error) => return Err(classify("reading a frame", &error)),
         };
         let raw = if first.is_ascii_digit() {
-            // The count and its space: no count Xmip reads has more digits
-            // than the ceiling itself.
-            let digits = usize::try_from(MAX_BODY.ilog10()).unwrap_or(usize::MAX) + 2;
             let mut count = Vec::new();
-            read::until(&mut self.reader, b' ', digits, &mut count)?;
+            read::until(&mut self.reader, b' ', COUNTED, &mut count)?;
             let count: usize = std::str::from_utf8(&count)
                 .ok()
                 .and_then(|c| c.trim().parse().ok())
