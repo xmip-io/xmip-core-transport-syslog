@@ -2,7 +2,7 @@
 //! declaration names (`crate::declaration`; ADR-0064, amendments 2026-09-26
 //! and 2026-11-26).
 
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 use transport::{Carrier, Configured};
 use xcore::settings::{Read, Settings};
 
@@ -52,13 +52,9 @@ impl Configured for SyslogTransport {
         .over(named.or(set).unwrap_or(Carrier::Udp));
         // A Send Location's defaults are filled in; a Receive Location's are
         // the constructor's own, since it sends nothing.
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "an integer out of a u8's range says no more than the message does"
-        )]
-        let priority = |name, held: u8| {
+        let priority = |name: &str, held: u8| {
             settings.optional_integer(name).map_or(Ok(held), |value| {
-                u8::try_from(value).map_err(|_| protocol_error("a priority out of range"))
+                fitting(value, format_args!("a {name} out of a priority's range"))
             })
         };
         let facility = priority("facility", FACILITY)?;
