@@ -2,6 +2,7 @@
 //! declaration names (`crate::declaration`; ADR-0064, amendments 2026-09-26
 //! and 2026-11-26).
 
+use transport::configured::Keeping;
 use transport::error::{Result, fitting, protocol_error};
 use transport::{Carrier, Configured};
 use xcore::settings::{Read, Settings};
@@ -63,17 +64,13 @@ impl Configured for SyslogTransport {
         Ok(transport)
     }
 
-    /// Each TCP sender's turn on a Receive Location taking at most `turn`.
-    fn turning_within(mut self, turn: std::time::Duration) -> Self {
-        self.connections = self.connections.turning_within(turn);
-        self
-    }
-
-    /// Each caller's turn on a Receive Location counted on `clock`.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.connections = self.connections.timed_by(clock);
-        self
-    }
+    /// The listener a receive over TCP takes from, and each TCP sender's
+    /// turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.connections,
+        kept_mut: |me| &mut me.connections,
+        bind: Self::bind_tcp,
+    });
 
     /// What every receive takes from, bound where a Receive Location
     /// listens on its carrier: a datagram socket, or a listener over TCP.
