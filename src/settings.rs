@@ -52,6 +52,10 @@ impl Configured for SyslogTransport {
         .over(named.or(set).unwrap_or(Carrier::Udp));
         // A Send Location's defaults are filled in; a Receive Location's are
         // the constructor's own, since it sends nothing.
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "an integer out of a u8's range says no more than the message does"
+        )]
         let priority = |name, held: u8| {
             settings.optional_integer(name).map_or(Ok(held), |value| {
                 u8::try_from(value).map_err(|_| protocol_error("a priority out of range"))
@@ -59,7 +63,7 @@ impl Configured for SyslogTransport {
         };
         let facility = priority("facility", FACILITY)?;
         let severity = priority("severity", SEVERITY)?;
-        transport = transport.as_priority(facility, severity);
+        transport = transport.at_priority(facility, severity);
         Ok(transport)
     }
 

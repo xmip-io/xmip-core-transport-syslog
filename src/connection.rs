@@ -50,13 +50,13 @@ impl Connection {
     pub fn next_message(&mut self) -> Result<Option<Arrived>> {
         let first = match self.reader.fill_buf() {
             Ok([]) => return Ok(None),
-            Ok(buffer) => buffer[0],
+            Ok([first, ..]) => *first,
             Err(error) => return Err(classify("reading a frame", &error)),
         };
         let raw = if first.is_ascii_digit() {
-            let mut count = Vec::new();
+            let mut count = Vec::with_capacity(COUNTED);
             read::until(&mut self.reader, b' ', COUNTED, &mut count)?;
-            let count: usize = std::str::from_utf8(&count)
+            let count: usize = str::from_utf8(&count)
                 .ok()
                 .and_then(|c| c.trim().parse().ok())
                 .ok_or_else(|| protocol_error("an octet count that is not a number"))?;
