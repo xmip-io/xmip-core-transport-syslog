@@ -42,6 +42,8 @@ pub mod connection;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod message;
 #[cfg(feature = "default")]
 mod settings;
@@ -64,16 +66,11 @@ pub use message::Header;
 #[cfg(feature = "default")]
 use net::{Target, ceiling};
 #[cfg(feature = "default")]
-use transport::error::{Result, classify, protocol_error};
-#[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::error::{Result, classify};
 #[cfg(feature = "default")]
 use transport::{
-    Acknowledgement, ArrivalIdentity, Arrived, Carrier, Configured, Directions, Pool, Pooled,
-    Taken, Transport, deadline::Within, kept::Kept, pool::alive, sender::Sender, serving::Serving,
-    socket,
+    Acknowledgement, Arrived, Carrier, Directions, Pool, Pooled, Transport, deadline::Within,
+    kept::Kept, pool::alive, sender::Sender, serving::Serving, socket,
 };
 
 /// Why a syslog message cannot be acknowledged after the receive cycle.
@@ -282,7 +279,7 @@ impl Transport for SyslogTransport {
 
     /// The carrier its address's scheme or its `carrier` setting chose, UDP
     /// where neither says ([`addressed`]): a Receive Location binds that one
-    /// alone ([`Configured::listening`]).
+    /// alone ([`Configured::listening`](transport::Configured::listening)).
     fn listens_over(&self) -> Carrier {
         self.carrier
     }
@@ -351,59 +348,12 @@ impl Transport for SyslogTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl SyslogTransport {
-    /// Both ends on this machine: a collector over TCP with octet counting
-    /// on an ephemeral local port — the carrier that holds a megabyte; the
-    /// datagram carrier is the one bound by default and it is exercised in
-    /// the tests — with the loopback timeout on the accept.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "loopback", "xmip")
-            .over(Carrier::Tcp)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for SyslogTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut connection = self.accept_one(listener)?;
-        connection
-            .next_message()?
-            .ok_or_else(|| protocol_error("the sender closed without a message"))?
-            .taken()
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for SyslogTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::PEER
-    }
-
-    /// A payload that already is a syslog message is sent as it is, and what
-    /// arrives is its MSG: the header is the origin, never the Stream.
-    fn refuses(&self, payload: &[u8]) -> Option<String> {
-        (payload.starts_with(b"<") && message::parse(payload).is_ok()).then(|| {
-            "already a syslog message: sent as it is, and its MSG is what arrives".to_string()
-        })
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind_tcp()?)))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self::new("127.0.0.1:0", &self.hostname, &self.app_name)
-            .send(&format!("syslog+tcp://{address}"), payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
+    use transport::Configured;
+    use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
 
     fn node() -> SyslogTransport {
