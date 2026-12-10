@@ -20,11 +20,18 @@ use transport::deadline::Within;
 use transport::error::{Result, classify, protocol_error};
 use transport::serving::{Open, Turn};
 
+/// The most an octet count and its space take: no count Xmip reads has more
+/// digits than the ceiling itself.
+const COUNTED: usize = MAX_BODY.ilog10() as usize + 2;
+
 /// One TCP sender's messages, octet-counted or newline-terminated, RFC 6587,
 /// each read within its turn.
+#[derive(Debug)]
 pub struct Connection {
     reader: BufReader<Within>,
     peer: SocketAddr,
+    /// A newline-terminated message as it is read, kept between messages.
+    line: Vec<u8>,
 }
 
 impl Connection {
@@ -34,6 +41,7 @@ impl Connection {
         Self {
             reader: BufReader::new(stream),
             peer,
+            line: Vec::new(),
         }
     }
 
@@ -45,16 +53,13 @@ impl Connection {
     pub fn next_message(&mut self) -> Result<Option<Arrived>> {
         let first = match self.reader.fill_buf() {
             Ok([]) => return Ok(None),
-            Ok(buffer) => buffer[0],
+            Ok([first, ..]) => *first,
             Err(error) => return Err(classify("reading a frame", &error)),
         };
-        let raw = if first.is_ascii_digit() {
-            // The count and its space: no count Xmip reads has more digits
-            // than the ceiling itself.
-            let digits = usize::try_from(MAX_BODY.ilog10()).unwrap_or(usize::MAX) + 2;
-            let mut count = Vec::new();
-            read::until(&mut self.reader, b' ', digits, &mut count)?;
-            let count: usize = std::str::from_utf8(&count)
+        if first.is_ascii_digit() {
+            let mut count = Vec::with_capacity(COUNTED);
+            read::until(&mut self.reader, b' ', COUNTED, &mut count)?;
+            let count: usize = str::from_utf8(&count)
                 .ok()
                 .and_then(|c| c.trim().parse().ok())
                 .ok_or_else(|| protocol_error("an octet count that is not a number"))?;
@@ -62,16 +67,19 @@ impl Connection {
             // Held as it arrives, never to the count a sender claimed before
             // it sent a byte of it (the estate code review of 2026-12-06:
             // `vec![0; count]` let 50 bytes cost 64 MiB a connection).
-            read::exact(&mut self.reader, count, "the message")?
-        } else {
-            let mut raw = Vec::new();
-            read::until(&mut self.reader, b'\n', MAX_BODY, &mut raw)?;
-            while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                raw.pop();
-            }
-            raw
-        };
-        crate::arrived(self.peer, &raw).map(Some)
+            let raw = read::exact(&mut self.reader, count, "the message")?;
+            return crate::arrived(self.peer, &raw).map(Some);
+        }
+        // Kept between messages, and never more than one read's worth once
+        // a long one is gone.
+        self.line.clear();
+        self.line.shrink_to(read::CHUNK);
+        read::until(&mut self.reader, b'\n', MAX_BODY, &mut self.line)?;
+        let mut raw: &[u8] = &self.line;
+        while let [rest @ .., b'\n' | b'\r'] = raw {
+            raw = rest;
+        }
+        crate::arrived(self.peer, raw).map(Some)
     }
 
     /// One turn for a kept listener: the next message, or the sender gone.

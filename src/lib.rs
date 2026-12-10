@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads syslog a Party sent: a count or a field that does not fit is refused, \
+                  never a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as syslog messages. One message is one Stream: the
 //! RFC 5424 header is addressing and travels in the origin URI, and MSG —
@@ -33,10 +42,14 @@ pub mod connection;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod message;
 #[cfg(feature = "default")]
 mod settings;
 
+#[cfg(feature = "default")]
+use std::borrow::Cow;
 #[cfg(feature = "default")]
 use std::io::Write;
 #[cfg(feature = "default")]
@@ -51,18 +64,13 @@ use declaration::{FACILITY, SEVERITY};
 #[cfg(feature = "default")]
 pub use message::Header;
 #[cfg(feature = "default")]
-use net::Target;
+use net::{Target, ceiling};
 #[cfg(feature = "default")]
-use transport::error::{Result, classify, protocol_error};
-#[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::error::{Result, classify};
 #[cfg(feature = "default")]
 use transport::{
-    Acknowledgement, ArrivalIdentity, Arrived, Carrier, Configured, Directions, Pool, Pooled,
-    Taken, Transport, deadline::Within, kept::Kept, pool::alive, sender::Sender, serving::Serving,
-    socket,
+    Acknowledgement, Arrived, Carrier, Directions, Pool, Pooled, Transport, deadline::Within,
+    kept::Kept, pool::alive, sender::Sender, serving::Serving, socket,
 };
 
 /// Why a syslog message cannot be acknowledged after the receive cycle.
@@ -74,8 +82,17 @@ pub const AT_MOST_ONCE: &str = "syslog answers no message: a datagram has nobody
 #[cfg(feature = "default")]
 pub const MAX_DATAGRAM: usize = 65_535;
 
+/// What a header naming this node adds to its names and MSG: `<PRI>1 `, a
+/// timestamp to the microsecond, the three nil fields and the spaces.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+const HEADER_ROOM: usize = 48;
+
+/// The most an octet count and its space take, RFC 6587.
+#[cfg(feature = "default")]
+const COUNT_ROOM: usize = usize::MAX.ilog10() as usize + 2;
+
+#[cfg(feature = "default")]
+#[derive(Clone, Debug)]
 pub struct SyslogTransport {
     bind: String,
     carrier: Carrier,
@@ -116,12 +133,16 @@ impl SyslogTransport {
     /// Messages sent name `hostname` and `app_name`, under [`FACILITY`] and
     /// [`SEVERITY`].
     #[must_use]
-    pub fn new(bind: impl Into<String>, hostname: &str, app_name: &str) -> Self {
+    pub fn new(
+        bind: impl Into<String>,
+        hostname: impl Into<String>,
+        app_name: impl Into<String>,
+    ) -> Self {
         Self {
             bind: bind.into(),
             carrier: Carrier::Udp,
-            hostname: hostname.to_string(),
-            app_name: app_name.to_string(),
+            hostname: hostname.into(),
+            app_name: app_name.into(),
             facility: FACILITY,
             severity: SEVERITY,
             timeout: None,
@@ -141,7 +162,7 @@ impl SyslogTransport {
 
     /// The facility and severity a wrapped payload is sent under.
     #[must_use]
-    pub const fn as_priority(mut self, facility: u8, severity: u8) -> Self {
+    pub const fn at_priority(mut self, facility: u8, severity: u8) -> Self {
         self.facility = facility;
         self.severity = severity;
         self
@@ -159,12 +180,11 @@ impl SyslogTransport {
     ///
     /// # Errors
     /// Where nothing arrived in time, or what arrived is not RFC 5424.
-    pub fn receive_datagram(&self, socket: &UdpSocket) -> Result<Arrived> {
+    pub fn receive_datagram(socket: &UdpSocket) -> Result<Arrived> {
+        // On the heap: 64 KiB is over what a stack array is let take.
         let mut buffer = vec![0u8; MAX_DATAGRAM];
-        let (read, peer) = socket
-            .recv_from(&mut buffer)
-            .map_err(|e| classify("receiving a datagram", &e))?;
-        arrived(peer, &buffer[..read])
+        let (datagram, peer) = socket::receive_datagram(socket, &mut buffer)?;
+        arrived(peer, datagram)
     }
 
     /// Bind the TCP listener and report the address actually assigned.
@@ -184,15 +204,23 @@ impl SyslogTransport {
         Ok(Connection::new(Within::new(stream), peer))
     }
 
-    /// `bytes` as a syslog message: as they are when they already are one,
-    /// else wrapped in a header naming this node.
-    #[must_use]
-    pub fn compose(&self, bytes: &[u8]) -> Vec<u8> {
+    /// `bytes` as a syslog message: borrowed as they are when they already
+    /// are one, else written after a header naming this node.
+    ///
+    /// # Errors
+    /// Never in practice: the message is written to memory.
+    pub fn compose<'a>(&self, bytes: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         if bytes.starts_with(b"<") && message::parse(bytes).is_ok() {
-            return bytes.to_vec();
+            return Ok(Cow::Borrowed(bytes));
         }
         let header = Header::now(self.facility, self.severity, &self.hostname, &self.app_name);
-        message::format(&header, bytes)
+        let room = [bytes.len(), self.hostname.len(), self.app_name.len()]
+            .into_iter()
+            .fold(HEADER_ROOM, usize::saturating_add);
+        let mut message = Vec::with_capacity(room);
+        message::write(&header, bytes, &mut message)
+            .map_err(|e| classify("composing the message", &e))?;
+        Ok(Cow::Owned(message))
     }
 }
 
@@ -223,7 +251,7 @@ pub(crate) fn arrived(peer: SocketAddr, raw: &[u8]) -> Result<Arrived> {
         msg,
         Acknowledgement::at_most_once(AT_MOST_ONCE),
     )
-    .from_peer(peer))
+    .observing_peer(peer))
 }
 
 #[cfg(feature = "default")]
@@ -251,7 +279,7 @@ impl Transport for SyslogTransport {
 
     /// The carrier its address's scheme or its `carrier` setting chose, UDP
     /// where neither says ([`addressed`]): a Receive Location binds that one
-    /// alone ([`Configured::listening`]).
+    /// alone ([`Configured::listening`](transport::Configured::listening)).
     fn listens_over(&self) -> Carrier {
         self.carrier
     }
@@ -264,7 +292,7 @@ impl Transport for SyslogTransport {
         match self.carrier {
             Carrier::Udp => {
                 let socket = self.datagrams.listener()?;
-                Ok(vec![self.receive_datagram(socket)?])
+                Ok(vec![Self::receive_datagram(socket)?])
             }
             Carrier::Tcp => {
                 let arrived = self.connections.next(
@@ -287,16 +315,18 @@ impl Transport for SyslogTransport {
         let bytes: &[u8] = &outgoing.gather()?;
         let (named, address) = addressed(target);
         let carrier = named.unwrap_or(self.carrier);
-        let message = self.compose(bytes);
+        let message = self.compose(bytes)?;
         match carrier {
             Carrier::Udp => {
-                if message.len() > MAX_DATAGRAM {
-                    return Err(protocol_error("a message over what a datagram carries"));
-                }
+                ceiling::within(message.len(), MAX_DATAGRAM, "one datagram carries")?;
                 self.sender.send_to(&message, address)
             }
             Carrier::Tcp => {
-                let mut frame = format!("{} ", message.len()).into_bytes();
+                // The count and the message go out in one write, so in one
+                // buffer: std's `write_all_vectored` is not stable.
+                let mut frame = Vec::with_capacity(message.len().saturating_add(COUNT_ROOM));
+                write!(frame, "{} ", message.len())
+                    .map_err(|e| classify("counting the frame", &e))?;
                 frame.extend_from_slice(&message);
                 self.collectors.exchange(
                     address,
@@ -304,11 +334,12 @@ impl Transport for SyslogTransport {
                     // bare until 2026-09-21, and a machine out of ephemeral
                     // ports waited without end.
                     || Ok(Collector(socket::connect_tcp(address, self.timeout)?)),
+                    // Written whole to the socket, which keeps no buffer: a
+                    // flush after it is no call at all (`TcpStream::flush`).
                     |collector| {
                         collector
                             .0
                             .write_all(&frame)
-                            .and_then(|()| collector.0.flush())
                             .map_err(|e| classify("writing the frame", &e))
                     },
                 )
@@ -317,58 +348,12 @@ impl Transport for SyslogTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl SyslogTransport {
-    /// Both ends on this machine: a collector over TCP with octet counting
-    /// on an ephemeral local port — the carrier that holds a megabyte; the
-    /// datagram carrier is the one bound by default and it is exercised in
-    /// the tests — with the loopback timeout on the accept.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "loopback", "xmip")
-            .over(Carrier::Tcp)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for SyslogTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut connection = self.accept_one(listener)?;
-        connection
-            .next_message()?
-            .ok_or_else(|| protocol_error("the sender closed without a message"))?
-            .taken()
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for SyslogTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::PEER
-    }
-
-    /// A payload that already is a syslog message is sent as it is, and what
-    /// arrives is its MSG: the header is the origin, never the Stream.
-    fn refuses(&self, payload: &[u8]) -> Option<String> {
-        (payload.starts_with(b"<") && message::parse(payload).is_ok()).then(|| {
-            "already a syslog message: sent as it is, and its MSG is what arrives".to_string()
-        })
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind_tcp()?)))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self::new("127.0.0.1:0", &self.hostname, &self.app_name)
-            .send(&format!("syslog+tcp://{address}"), payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+    use transport::Configured;
+    use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
 
     fn node() -> SyslogTransport {
@@ -416,15 +401,16 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole_and_refuses_a_message() {
         let collector = SyslogTransport::loopback();
-        assert!(collector.ceiling().is_none());
+        assert_matches!(collector.ceiling(), None);
         for (name, bytes) in edge_payloads() {
-            assert!(collector.refuses(&bytes).is_none(), "{name}");
+            assert_matches!(collector.refuses(&bytes), None, "{name}");
             assert_eq!(collector.round(&bytes).expect(name).bytes, bytes, "{name}");
         }
         // A declared refusal is true: a message goes as it is and its MSG
         // is what comes back.
         let already = b"<13>1 - other app - - - already";
-        assert!(collector.refuses(already).is_some());
+        assert_matches!(collector.refuses(already), Some(_));
+        assert_matches!(collector.compose(already), Ok(Cow::Borrowed(_)));
         assert_eq!(collector.round(already).expect("as-is").bytes, b"already");
     }
 
@@ -435,7 +421,7 @@ mod tests {
         node()
             .send(&format!("syslog://{address}"), b"ping\r\npong")
             .expect("sending");
-        let arrived = far_end.receive_datagram(&socket).expect("receiving");
+        let arrived = SyslogTransport::receive_datagram(&socket).expect("receiving");
         assert!(!arrived.defers(), "syslog is at-most-once");
         let arrived = arrived.taken().expect("taken");
         assert_eq!(arrived.bytes, b"ping\r\npong");
@@ -447,7 +433,7 @@ mod tests {
         node()
             .send(&address, b"<13>1 - other app - - - already")
             .expect("as-is");
-        let arrived = far_end.receive_datagram(&socket).expect("receiving");
+        let arrived = SyslogTransport::receive_datagram(&socket).expect("receiving");
         let arrived = arrived.taken().expect("taken");
         assert_eq!(arrived.bytes, b"already");
         assert!(arrived.origin_uri.contains("severity=5&host=other&app=app"));
@@ -477,7 +463,7 @@ mod tests {
         assert_eq!(first.bytes, b"counted\nwith newline");
         assert_eq!(one.bytes, b"line one");
         assert_eq!(two.bytes, b"line two");
-        assert!(connection.next_message().expect("closed").is_none());
+        assert_matches!(connection.next_message(), Ok(None));
     }
 
     #[test]

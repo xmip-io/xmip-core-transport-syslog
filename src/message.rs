@@ -6,66 +6,84 @@
 //! and MSG is whatever follows the one space after them. This file reads the
 //! header and hands MSG back untouched; MSG is the Stream.
 
+use std::borrow::Cow;
+use std::fmt;
+use std::io::{self, Write};
+
 use codec::civil::CivilTime;
 use transport::error::{Result, protocol_error};
 use xcore::{Clock, NANOS_A_SECOND, SystemClock};
 
-/// Everything before MSG.
+/// What RFC 5424 writes for a header field nobody knows.
+const NIL: &str = "-";
+
+/// Everything before MSG, borrowed from the message it was read from or
+/// from the node that writes it; only text that is not UTF-8 is copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Header {
+pub struct Header<'a> {
     pub facility: u8,
     pub severity: u8,
-    pub timestamp: String,
-    pub hostname: String,
-    pub app_name: String,
-    pub proc_id: String,
-    pub msg_id: String,
+    pub timestamp: Cow<'a, str>,
+    pub hostname: Cow<'a, str>,
+    pub app_name: Cow<'a, str>,
+    pub proc_id: Cow<'a, str>,
+    pub msg_id: Cow<'a, str>,
     /// `-`, or the elements as written.
-    pub structured_data: String,
+    pub structured_data: Cow<'a, str>,
 }
 
-impl Header {
+impl<'a> Header<'a> {
     /// A header from `hostname` and `app_name`, stamped now, the rest `-`.
     #[must_use]
-    pub fn now(facility: u8, severity: u8, hostname: &str, app_name: &str) -> Self {
+    pub fn now(facility: u8, severity: u8, hostname: &'a str, app_name: &'a str) -> Self {
         Self {
             facility,
             severity,
-            timestamp: timestamp_now(),
-            hostname: nil_if_empty(hostname),
-            app_name: nil_if_empty(app_name),
-            proc_id: "-".to_string(),
-            msg_id: "-".to_string(),
-            structured_data: "-".to_string(),
+            timestamp: Cow::Owned(timestamp_now()),
+            hostname: Cow::Borrowed(nil_if_empty(hostname)),
+            app_name: Cow::Borrowed(nil_if_empty(app_name)),
+            proc_id: Cow::Borrowed(NIL),
+            msg_id: Cow::Borrowed(NIL),
+            structured_data: Cow::Borrowed(NIL),
         }
     }
 
-    /// PRI as the wire writes it.
+    /// PRI as the wire writes it: the facility times eight plus the
+    /// severity.
     #[must_use]
     pub const fn priority(&self) -> u16 {
-        (self.facility as u16) * 8 + (self.severity as u16 & 7)
+        ((self.facility as u16) << 3) | (self.severity & 7) as u16
     }
 }
 
-/// `header` and `msg` as one syslog message.
-#[must_use]
-pub fn format(header: &Header, msg: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "<{}>1 {} {} {} {} {} {}",
-        header.priority(),
-        header.timestamp,
-        header.hostname,
-        header.app_name,
-        header.proc_id,
-        header.msg_id,
-        header.structured_data
-    )
-    .into_bytes();
-    if !msg.is_empty() {
-        out.push(b' ');
-        out.extend_from_slice(msg);
+/// The header as the wire writes it, MSG left out.
+impl fmt::Display for Header<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "<{}>1 {} {} {} {} {} {}",
+            self.priority(),
+            self.timestamp,
+            self.hostname,
+            self.app_name,
+            self.proc_id,
+            self.msg_id,
+            self.structured_data
+        )
     }
-    out
+}
+
+/// `header` and `msg` as one syslog message, written to `out`.
+///
+/// # Errors
+/// Where `out` refuses a write.
+pub fn write(header: &Header<'_>, msg: &[u8], out: &mut impl Write) -> io::Result<()> {
+    write!(out, "{header}")?;
+    if !msg.is_empty() {
+        out.write_all(b" ")?;
+        out.write_all(msg)?;
+    }
+    Ok(())
 }
 
 /// Read one syslog message: the header, and MSG as the bytes that follow it.
@@ -73,103 +91,116 @@ pub fn format(header: &Header, msg: &[u8]) -> Vec<u8> {
 /// # Errors
 /// Not RFC 5424: no PRI, a version that is not 1, a header field missing,
 /// or structured data that does not close.
-pub fn parse(bytes: &[u8]) -> Result<(Header, &[u8])> {
+pub fn parse(bytes: &[u8]) -> Result<(Header<'_>, &[u8])> {
     let rest = bytes
         .strip_prefix(b"<")
         .ok_or_else(|| protocol_error("a message that does not open with <PRI>"))?;
-    let close = rest
+    let (digits, rest) = rest
         .iter()
         .position(|b| *b == b'>')
         .filter(|at| (1..=3).contains(at))
+        .and_then(|at| rest.split_at_checked(at))
         .ok_or_else(|| protocol_error("a PRI that is not one to three digits"))?;
-    let priority: u16 = std::str::from_utf8(&rest[..close])
+    let priority: u8 = str::from_utf8(digits)
         .ok()
         .and_then(|digits| digits.parse().ok())
         .filter(|p| *p <= 191)
         .ok_or_else(|| protocol_error("a PRI outside 0 to 191"))?;
-    let rest = rest[close + 1..]
-        .strip_prefix(b"1 ")
+    let mut rest = rest
+        .strip_prefix(b">1 ")
         .ok_or_else(|| protocol_error("a version that is not 1"))?;
-    let mut at = 0usize;
-    let mut fields = Vec::with_capacity(5);
-    for name in ["TIMESTAMP", "HOSTNAME", "APP-NAME", "PROCID", "MSGID"] {
-        let field = word(rest, &mut at)
-            .ok_or_else(|| protocol_error(format!("a header without {name}")))?;
-        fields.push(field);
-    }
-    let structured_data = structured_data(rest, &mut at)?;
-    let msg = match rest.get(at) {
-        None => &rest[rest.len()..],
-        Some(b' ') => &rest[at + 1..],
+    let mut field = |name: &str| {
+        word(&mut rest)
+            .map(String::from_utf8_lossy)
+            .ok_or_else(|| protocol_error(format!("a header without {name}")))
+    };
+    let timestamp = field("TIMESTAMP")?;
+    let hostname = field("HOSTNAME")?;
+    let app_name = field("APP-NAME")?;
+    let proc_id = field("PROCID")?;
+    let msg_id = field("MSGID")?;
+    let structured_data = structured_data(&mut rest)?;
+    let msg = match rest.split_first() {
+        None => rest,
+        Some((b' ', msg)) => msg,
         Some(_) => return Err(protocol_error("structured data not followed by a space")),
     };
-    let text = |index: usize| String::from_utf8_lossy(fields[index]).into_owned();
-    let facility = u8::try_from(priority / 8).unwrap_or(0);
-    let severity = u8::try_from(priority % 8).unwrap_or(0);
     Ok((
         Header {
-            facility,
-            severity,
-            timestamp: text(0),
-            hostname: text(1),
-            app_name: text(2),
-            proc_id: text(3),
-            msg_id: text(4),
+            facility: priority / 8,
+            severity: priority % 8,
+            timestamp,
+            hostname,
+            app_name,
+            proc_id,
+            msg_id,
             structured_data,
         },
         msg,
     ))
 }
 
-/// One space-terminated, non-empty header field.
-fn word<'a>(rest: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let start = *at;
-    let end = rest[start..].iter().position(|b| *b == b' ')? + start;
-    if end == start {
-        return None;
-    }
-    *at = end + 1;
-    Some(&rest[start..end])
+/// One space-terminated, non-empty header field, taken off the front of
+/// `rest` with its space.
+fn word<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let whole: &'a [u8] = rest;
+    let end = whole
+        .iter()
+        .position(|b| *b == b' ')
+        .filter(|end| *end > 0)?;
+    let (word, after) = whole.split_at_checked(end)?;
+    *rest = after.strip_prefix(b" ")?;
+    Some(word)
 }
 
-/// `-`, or every `[...]` element, quotes and escapes honored.
-fn structured_data(rest: &[u8], at: &mut usize) -> Result<String> {
-    if rest.get(*at) == Some(&b'-') {
-        *at += 1;
-        return Ok("-".to_string());
+/// `-`, or every `[...]` element, quotes and escapes honored, taken off the
+/// front of `rest`.
+fn structured_data<'a>(rest: &mut &'a [u8]) -> Result<Cow<'a, str>> {
+    let whole: &'a [u8] = rest;
+    if let Some(after) = whole.strip_prefix(b"-") {
+        *rest = after;
+        return Ok(Cow::Borrowed(NIL));
     }
-    let start = *at;
-    while rest.get(*at) == Some(&b'[') {
-        let mut quoted = false;
-        let mut escaped = false;
-        loop {
-            let byte = *rest
-                .get(*at)
-                .ok_or_else(|| protocol_error("structured data that does not close"))?;
-            *at += 1;
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' if quoted => escaped = true,
-                b'"' => quoted = !quoted,
-                b']' if !quoted => break,
-                _ => {}
-            }
+    // An element opens with `[` and closes with a `]` outside quotes, where
+    // a backslash escapes the byte after it; the first byte after an element
+    // that opens no other ends the structured data.
+    let mut open = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    let end = whole.iter().position(|byte| {
+        if !open {
+            open = *byte == b'[';
+            return !open;
         }
-    }
-    if *at == start {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted.toggle(),
+            b']' if !quoted => open = false,
+            _ => {}
+        }
+        false
+    });
+    let end = match end {
+        None if open => return Err(protocol_error("structured data that does not close")),
+        None => whole.len(),
+        Some(end) => end,
+    };
+    let Some((data, after)) = whole
+        .split_at_checked(end)
+        .filter(|(data, _)| !data.is_empty())
+    else {
         return Err(protocol_error(
             "structured data that is neither - nor [element]",
         ));
-    }
-    Ok(String::from_utf8_lossy(&rest[start..*at]).into_owned())
+    };
+    *rest = after;
+    Ok(String::from_utf8_lossy(data))
 }
 
-fn nil_if_empty(value: &str) -> String {
-    if value.is_empty() {
-        "-".to_string()
-    } else {
-        value.to_string()
-    }
+/// `value`, or `-` where it is empty.
+fn nil_if_empty(value: &str) -> &str {
+    if value.is_empty() { NIL } else { value }
 }
 
 /// Now, as RFC 5424 writes it: `2026-09-08T10:30:00.123456Z`.
@@ -185,12 +216,19 @@ fn timestamp(unix_nanos: i128) -> String {
     let seconds = i64::try_from(unix_nanos.div_euclid(NANOS_A_SECOND)).unwrap_or(0);
     let micros = unix_nanos.rem_euclid(NANOS_A_SECOND) / 1_000;
     let whole = CivilTime::from_unix(seconds).rfc3339();
-    format!("{}.{micros:06}Z", whole.trim_end_matches('Z'))
+    format!("{}.{micros:06}Z", whole.trim_suffix('Z'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+
+    fn written(header: &Header<'_>, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write(header, msg, &mut out).expect("written");
+        out
+    }
 
     #[test]
     fn a_message_round_trips_through_its_header() {
@@ -204,29 +242,60 @@ mod tests {
             msg_id: "ORDER".into(),
             structured_data: r#"[x@1 a="b\]c" d="e"][y@2]"#.into(),
         };
-        let bytes = format(&header, b"ping\r\npong");
+        let bytes = written(&header, b"ping\r\npong");
         assert!(bytes.starts_with(b"<165>1 2026-09-08T10:30:00Z edge-01 xmip - ORDER [x@1"));
         let (back, msg) = parse(&bytes).expect("parse");
         assert_eq!(back, header);
         assert_eq!(msg, b"ping\r\npong");
-        let bare = format(&header, b"");
+        let bare = written(&header, b"");
         let (_, empty) = parse(&bare).expect("no msg");
         assert_eq!(empty, b"");
     }
 
     #[test]
     fn what_is_not_rfc_5424_is_refused() {
-        assert!(parse(b"hello").is_err(), "no PRI");
-        assert!(parse(b"<1234>1 - - - - - -").is_err(), "four digits");
-        assert!(parse(b"<200>1 - - - - - -").is_err(), "over 191");
-        assert!(parse(b"<34>0 - - - - - -").is_err(), "version 0");
-        assert!(parse(b"<34>1 - - -").is_err(), "short");
-        assert!(parse(b"<34>1 - - - - - [a").is_err(), "unclosed");
-        assert!(parse(b"<34>1 - - - - - x").is_err(), "bad SD");
-        assert!(parse(b"<34>1 - - - - - -x").is_err(), "no space");
+        assert_matches!(parse(b"hello"), Err(_), "no PRI");
+        assert_matches!(parse(b"<>1 - - - - - -"), Err(_), "no digits");
+        assert_matches!(parse(b"<1234>1 - - - - - -"), Err(_), "four digits");
+        assert_matches!(parse(b"<200>1 - - - - - -"), Err(_), "over 191");
+        assert_matches!(parse(b"<34>0 - - - - - -"), Err(_), "version 0");
+        assert_matches!(parse(b"<34>1 - - -"), Err(_), "short");
+        assert_matches!(parse(b"<34>1 -  - - - -"), Err(_), "an empty field");
+        assert_matches!(parse(b"<34>1 - - - - - [a"), Err(_), "unclosed");
+        assert_matches!(
+            parse(b"<34>1 - - - - - [a][b"),
+            Err(_),
+            "the second unclosed"
+        );
+        assert_matches!(parse(b"<34>1 - - - - - x"), Err(_), "bad SD");
+        assert_matches!(parse(b"<34>1 - - - - - "), Err(_), "no SD");
+        assert_matches!(parse(b"<34>1 - - - - - -x"), Err(_), "no space");
+        assert_matches!(parse(b"<34>1 - - - - - [a]x"), Err(_), "no space after [a]");
         let (header, msg) = parse(b"<34>1 - - - - - - ").expect("empty msg");
         assert_eq!((header.facility, header.severity), (4, 2));
         assert_eq!(msg, b"");
+    }
+
+    #[test]
+    fn structured_data_runs_to_the_end_or_the_space_before_msg() {
+        let (header, msg) = parse(br#"<13>1 - - - - - [a k="v]"]"#).expect("to the end");
+        assert_eq!(header.structured_data, r#"[a k="v]"]"#);
+        assert_eq!(msg, b"");
+        let (header, msg) = parse(br#"<191>1 - - - - - [a k="\"]"][b] [c]"#).expect("then MSG");
+        assert_eq!(header.structured_data, r#"[a k="\"]"][b]"#);
+        assert_eq!((header.facility, header.severity), (23, 7));
+        assert_eq!(msg, b"[c]");
+    }
+
+    #[test]
+    fn a_header_borrows_what_it_read_and_a_node_s_names() {
+        let bytes = b"<34>1 2026-09-08T10:30:00Z edge-01 xmip 7 ORDER - hi";
+        let (header, _) = parse(bytes).expect("parse");
+        assert_matches!(header.hostname, Cow::Borrowed("edge-01"));
+        assert_matches!(header.structured_data, Cow::Borrowed("-"));
+        let now = Header::now(1, 6, "", "xmip");
+        assert_matches!(now.app_name, Cow::Borrowed("xmip"));
+        assert_eq!(now.priority(), 14);
     }
 
     #[test]
