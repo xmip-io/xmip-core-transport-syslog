@@ -309,6 +309,10 @@ impl Transport for SyslogTransport {
         transport::Sending::Gathered("one syslog message carries the whole body")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one syslog message carries the whole body")
+    }
+
     /// To `syslog://host:514`, `syslog+tcp://host:514`, or `host:port` over
     /// the configured carrier ([`addressed`]).
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
