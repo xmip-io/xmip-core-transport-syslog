@@ -51,7 +51,7 @@ side's socket for the next receive.
   socket or listener, without the node's guard, and a Send Location sends
   plain UDP or TCP. An arrival carries its sender's socket address
   (`ArrivalIdentity::PEER`); in the service, a network receive that mutual
-  TLS (Transport Layer Security) did not prove is refused (open problem
+  TLS (Transport Layer Security) did not prove is refused (problem
   196).
 - **What it presents.** Nothing: a wrapped header's HOSTNAME and APP-NAME
   are settings, not an identity. A Location naming a secret is refused as
